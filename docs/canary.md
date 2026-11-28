@@ -71,8 +71,9 @@ node scripts/deploy.js canary-results/report.json deployment.json
 ```
 
 The command applies only the report's immutable candidate digest to the eight runtime
-services with `--no-build --wait`. It records timestamped deployment transitions in
-`deployment.json`; if the candidate update fails, it applies the report's immutable
+services with `--no-build --wait`, then requires three bounded checkout probes through
+the local gateway. It records timestamped deployment transitions in `deployment.json`;
+if the candidate update or traffic verification fails, it applies the report's immutable
 stable digest and finishes `ROLLED_BACK`, or `FAILED` when that restoration also fails.
 The journal is retained and temporary overrides are removed. This command operates on
 the current local Compose project; it does not retag images or change infrastructure

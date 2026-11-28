@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
+import { probe } from "./canary.js";
 import { releaseOverrideFor, verifiedImages } from "./release.js";
 
 const dockerCompose = (composeFile, overrideFile) => spawnSync(
@@ -12,10 +13,18 @@ const dockerCompose = (composeFile, overrideFile) => spawnSync(
   { stdio: "inherit" },
 );
 
-export function deploy(report, {
+export async function verifyCandidate(url = "http://127.0.0.1:8080", runProbe = probe) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!(await runProbe(url, true)).ok) return false;
+  }
+  return true;
+}
+
+export async function deploy(report, {
   journalPath = "deployment.json",
   composeFile = "compose.yaml",
   runCompose = dockerCompose,
+  runVerification = verifyCandidate,
   now = () => new Date().toISOString(),
   id = randomUUID(),
 } = {}) {
@@ -46,12 +55,20 @@ export function deploy(report, {
     record("PREPARING");
     record("DEPLOYING");
     if (apply(candidateOverride)) {
-      record("SUCCEEDED");
-      return { journal, exitCode: 0 };
+      record("VERIFYING");
+      try {
+        if (await runVerification()) {
+          record("SUCCEEDED");
+          return { journal, exitCode: 0 };
+        }
+      } catch {}
     }
-    record("ROLLING_BACK", "candidate apply failed");
+    const reason = journal.status === "VERIFYING"
+      ? "candidate traffic verification failed"
+      : "candidate apply failed";
+    record("ROLLING_BACK", reason);
     if (apply(stableOverride)) {
-      record("ROLLED_BACK", "candidate apply failed");
+      record("ROLLED_BACK", reason);
     } else {
       record("FAILED", "candidate and rollback apply failed");
     }
@@ -61,7 +78,7 @@ export function deploy(report, {
   }
 }
 
-export function run(reportPath, journalPath) {
+export async function run(reportPath, journalPath) {
   if (!reportPath) {
     throw new Error("Usage: node scripts/deploy.js <canary-report.json> [deployment.json]");
   }
@@ -71,6 +88,6 @@ export function run(reportPath, journalPath) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  try { process.exitCode = run(process.argv[2], process.argv[3]).exitCode; }
+  try { process.exitCode = (await run(process.argv[2], process.argv[3])).exitCode; }
   catch (error) { console.error(error.message); process.exitCode = 1; }
 }

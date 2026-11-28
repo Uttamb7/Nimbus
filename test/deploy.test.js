@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { deploy } from "../scripts/deploy.js";
+import { deploy, verifyCandidate } from "../scripts/deploy.js";
 
 const digest = (character) => `ghcr.io/uttamb7/nimbus@sha256:${character.repeat(64)}`;
 const report = () => ({
@@ -19,10 +19,11 @@ function workspace(t) {
   return { directory, journal: join(directory, "deployment.json") };
 }
 
-test("local deployment applies the verified candidate and records its lifecycle", (t) => {
+test("local deployment applies and verifies the candidate before succeeding", async (t) => {
   const { journal } = workspace(t);
   const calls = [];
-  const result = deploy(report(), {
+  let verifications = 0;
+  const result = await deploy(report(), {
     journalPath: journal,
     composeFile: "base.yaml",
     id: "deployment",
@@ -31,12 +32,14 @@ test("local deployment applies the verified candidate and records its lifecycle"
       calls.push({ compose, override, contents: readFileSync(override, "utf8") });
       return { status: 0 };
     },
+    runVerification: async () => { verifications += 1; return true; },
   });
 
   assert.equal(result.exitCode, 0);
   assert.deepEqual(result.journal.transitions.map(({ status }) => status), [
-    "PREPARING", "DEPLOYING", "SUCCEEDED",
+    "PREPARING", "DEPLOYING", "VERIFYING", "SUCCEEDED",
   ]);
+  assert.equal(verifications, 1);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].compose, "base.yaml");
   assert.match(calls[0].contents, new RegExp(digest("b")));
@@ -44,10 +47,10 @@ test("local deployment applies the verified candidate and records its lifecycle"
   assert.equal(JSON.parse(readFileSync(journal, "utf8")).status, "SUCCEEDED");
 });
 
-test("failed candidate deployment restores the verified stable image", (t) => {
+test("failed candidate deployment restores the verified stable image", async (t) => {
   const { journal } = workspace(t);
   const images = [];
-  const result = deploy(report(), {
+  const result = await deploy(report(), {
     journalPath: journal,
     runCompose: (compose, override) => {
       images.push(readFileSync(override, "utf8"));
@@ -64,10 +67,49 @@ test("failed candidate deployment restores the verified stable image", (t) => {
   assert.equal(JSON.parse(readFileSync(journal, "utf8")).status, "ROLLED_BACK");
 });
 
-test("failed rollback is retained as a terminal deployment failure", (t) => {
+test("failed traffic verification restores stable without recording response details", async (t) => {
+  const { journal } = workspace(t);
+  const images = [];
+  const result = await deploy(report(), {
+    journalPath: journal,
+    runCompose: (compose, override) => {
+      images.push(readFileSync(override, "utf8"));
+      return { status: 0 };
+    },
+    runVerification: async () => false,
+  });
+
+  assert.equal(result.exitCode, 1);
+  assert.deepEqual(result.journal.transitions.map(({ status }) => status), [
+    "PREPARING", "DEPLOYING", "VERIFYING", "ROLLING_BACK", "ROLLED_BACK",
+  ]);
+  assert.match(images[0], new RegExp(digest("b")));
+  assert.match(images[1], new RegExp(digest("a")));
+  assert.equal(result.journal.transitions.at(-1).reason, "candidate traffic verification failed");
+});
+
+test("candidate verification requires three valid checkout probes", async () => {
+  const calls = [];
+  assert.equal(await verifyCandidate("http://gateway", async (...args) => {
+    calls.push(args);
+    return { ok: true };
+  }), true);
+  assert.deepEqual(calls, [
+    ["http://gateway", true], ["http://gateway", true], ["http://gateway", true],
+  ]);
+
+  let failures = 0;
+  assert.equal(await verifyCandidate("http://gateway", async () => {
+    failures += 1;
+    return { ok: failures < 2 };
+  }), false);
+  assert.equal(failures, 2);
+});
+
+test("failed rollback is retained as a terminal deployment failure", async (t) => {
   const { journal } = workspace(t);
   let calls = 0;
-  const result = deploy(report(), {
+  const result = await deploy(report(), {
     journalPath: journal,
     runCompose: () => { calls += 1; return { status: 1 }; },
   });
@@ -78,7 +120,7 @@ test("failed rollback is retained as a terminal deployment failure", (t) => {
   assert.match(result.journal.transitions.at(-1).reason, /rollback/);
 });
 
-test("invalid reports fail before Compose or journal writes", (t) => {
+test("invalid reports fail before Compose or journal writes", async (t) => {
   const { journal } = workspace(t);
   let calls = 0;
   for (const invalid of [
@@ -86,7 +128,7 @@ test("invalid reports fail before Compose or journal writes", (t) => {
     { ...report(), images: { ...report().images, stable: { digest: "invalid" } } },
     { ...report(), images: { ...report().images, candidate: { digest: `ghcr.io/uttamb7/nimbus:${"c".repeat(40)}` } } },
   ]) {
-    assert.throws(() => deploy(invalid, {
+    await assert.rejects(deploy(invalid, {
       journalPath: journal,
       runCompose: () => { calls += 1; return { status: 0 }; },
     }));
