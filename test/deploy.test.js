@@ -32,7 +32,10 @@ test("local deployment applies and verifies the candidate before succeeding", as
       calls.push({ compose, override, contents: readFileSync(override, "utf8") });
       return { status: 0 };
     },
-    runVerification: async () => { verifications += 1; return true; },
+    runVerification: async () => {
+      verifications += 1;
+      return { passed: true, samples: 50, successes: 50, successRate: 1, p95LatencyMs: 100 };
+    },
   });
 
   assert.equal(result.exitCode, 0);
@@ -40,6 +43,9 @@ test("local deployment applies and verifies the candidate before succeeding", as
     "PREPARING", "DEPLOYING", "VERIFYING", "SUCCEEDED",
   ]);
   assert.equal(verifications, 1);
+  assert.deepEqual(result.journal.verification, {
+    samples: 50, successes: 50, successRate: 1, p95LatencyMs: 100,
+  });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].compose, "base.yaml");
   assert.match(calls[0].contents, new RegExp(digest("b")));
@@ -76,7 +82,9 @@ test("failed traffic verification restores stable without recording response det
       images.push(readFileSync(override, "utf8"));
       return { status: 0 };
     },
-    runVerification: async () => false,
+    runVerification: async () => ({
+      passed: false, samples: 1, successes: 0, successRate: 0, p95LatencyMs: 100,
+    }),
   });
 
   assert.equal(result.exitCode, 1);
@@ -88,22 +96,32 @@ test("failed traffic verification restores stable without recording response det
   assert.equal(result.journal.transitions.at(-1).reason, "candidate traffic verification failed");
 });
 
-test("candidate verification requires three valid checkout probes", async () => {
+test("candidate verification gates success on sample count, success rate, and p95", async () => {
   const calls = [];
-  assert.equal(await verifyCandidate("http://gateway", async (...args) => {
+  const passing = await verifyCandidate("http://gateway", async (...args) => {
     calls.push(args);
-    return { ok: true };
-  }), true);
-  assert.deepEqual(calls, [
-    ["http://gateway", true], ["http://gateway", true], ["http://gateway", true],
-  ]);
+    return { ok: true, latencyMs: calls.length };
+  });
+  assert.deepEqual(passing, {
+    passed: true, samples: 50, successes: 50, successRate: 1, p95LatencyMs: 48,
+  });
+  assert.equal(calls.length, 50);
+  assert.deepEqual(calls[0], ["http://gateway", true]);
 
-  let failures = 0;
-  assert.equal(await verifyCandidate("http://gateway", async () => {
-    failures += 1;
-    return { ok: failures < 2 };
-  }), false);
-  assert.equal(failures, 2);
+  const failed = await verifyCandidate("http://gateway", async () => ({
+    ok: false, latencyMs: 10,
+  }));
+  assert.deepEqual(failed, {
+    passed: false, samples: 1, successes: 0, successRate: 0, p95LatencyMs: 10,
+  });
+
+  const slow = await verifyCandidate("http://gateway", async () => ({
+    ok: true, latencyMs: 501,
+  }));
+  assert.equal(slow.samples, 50);
+  assert.equal(slow.successRate, 1);
+  assert.equal(slow.p95LatencyMs, 501);
+  assert.equal(slow.passed, false);
 });
 
 test("failed rollback is retained as a terminal deployment failure", async (t) => {

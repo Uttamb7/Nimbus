@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
-import { probe } from "./canary.js";
+import { probe, summarize, thresholds } from "./canary.js";
 import { releaseOverrideFor, verifiedImages } from "./release.js";
 
 const dockerCompose = (composeFile, overrideFile) => spawnSync(
@@ -14,10 +14,21 @@ const dockerCompose = (composeFile, overrideFile) => spawnSync(
 );
 
 export async function verifyCandidate(url = "http://127.0.0.1:8080", runProbe = probe) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (!(await runProbe(url, true)).ok) return false;
+  const samples = [];
+  const sampleCount = thresholds.minSamples;
+  const requiredSuccesses = Math.ceil(sampleCount * thresholds.minSuccessRate);
+  for (let attempt = 0; attempt < sampleCount; attempt++) {
+    samples.push(await runProbe(url, true));
+    const successes = samples.filter((sample) => sample.ok).length;
+    if (successes + sampleCount - samples.length < requiredSuccesses) break;
   }
-  return true;
+  const evidence = summarize(samples);
+  return {
+    ...evidence,
+    passed: evidence.samples === sampleCount
+      && evidence.successRate >= thresholds.minSuccessRate
+      && evidence.p95LatencyMs <= thresholds.maxP95Ms,
+  };
 }
 
 export async function deploy(report, {
@@ -57,7 +68,9 @@ export async function deploy(report, {
     if (apply(candidateOverride)) {
       record("VERIFYING");
       try {
-        if (await runVerification()) {
+        const { passed, ...evidence } = await runVerification();
+        journal.verification = evidence;
+        if (passed) {
           record("SUCCEEDED");
           return { journal, exitCode: 0 };
         }

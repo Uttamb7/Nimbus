@@ -71,10 +71,11 @@ node scripts/deploy.js canary-results/report.json deployment.json
 ```
 
 The command applies only the report's immutable candidate digest to the eight runtime
-services with `--no-build --wait`, then requires three bounded checkout probes through
-the local gateway. It records timestamped deployment transitions in `deployment.json`;
-if the candidate update or traffic verification fails, it applies the report's immutable
-stable digest and finishes `ROLLED_BACK`, or `FAILED` when that restoration also fails.
+services with `--no-build --wait`, then samples 50 bounded checkouts through the local
+gateway. The deployed candidate must meet the verifier's 99% success-rate and 500 ms p95
+limits. The journal records only aggregate sample evidence; if the candidate update or
+traffic gate fails, it applies the report's immutable stable digest and finishes
+`ROLLED_BACK`, or `FAILED` when that restoration also fails.
 The journal is retained and temporary overrides are removed. This command operates on
 the current local Compose project; it does not retag images or change infrastructure
 services. The regular pipeline's `latest` tag is a build-delivery pointer, not a
