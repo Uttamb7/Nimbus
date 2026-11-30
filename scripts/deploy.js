@@ -40,6 +40,7 @@ export async function deploy(report, {
   id = randomUUID(),
 } = {}) {
   const images = verifiedImages(report);
+  const lockPath = `${resolve(composeFile)}.deploy.lock`;
   const journal = {
     id,
     stableImage: images.stable,
@@ -57,8 +58,17 @@ export async function deploy(report, {
     catch { return false; }
   };
 
-  const directory = mkdtempSync(join(tmpdir(), "nimbus-deploy-"));
   try {
+    writeFileSync(lockPath, `${id}\n`, { flag: "wx", flush: true });
+  } catch (error) {
+    if (error.code === "EEXIST") {
+      throw new Error(`deployment already in progress for ${resolve(composeFile)}`);
+    }
+    throw error;
+  }
+  let directory;
+  try {
+    directory = mkdtempSync(join(tmpdir(), "nimbus-deploy-"));
     const candidateOverride = join(directory, "candidate.override.yaml");
     const stableOverride = join(directory, "stable.override.yaml");
     writeFileSync(candidateOverride, releaseOverrideFor(images.candidate));
@@ -87,7 +97,8 @@ export async function deploy(report, {
     }
     return { journal, exitCode: 1 };
   } finally {
-    rmSync(directory, { recursive: true, force: true });
+    if (directory) rmSync(directory, { recursive: true, force: true });
+    rmSync(lockPath, { force: true });
   }
 }
 

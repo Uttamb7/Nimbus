@@ -78,7 +78,10 @@ traffic gate fails, it applies the report's immutable stable digest and finishes
 `ROLLED_BACK`, or `FAILED` when that restoration also fails.
 The journal is retained and temporary overrides are removed. This command operates on
 the current local Compose project; it does not retag images or change infrastructure
-services. The regular pipeline's `latest` tag is a build-delivery pointer, not a
+services. One controller can target a resolved Compose file at a time; it holds a
+`<compose-file>.deploy.lock` file until success or rollback completes. After an abrupt
+process or host termination, confirm no deployment process is running before removing
+that stale lock. The regular pipeline's `latest` tag is a build-delivery pointer, not a
 canary promotion record.
 
 Nimbus does not deploy to AWS or production. This workflow is isolated image

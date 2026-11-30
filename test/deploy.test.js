@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { deploy, verifyCandidate } from "../scripts/deploy.js";
 
@@ -19,13 +19,16 @@ function workspace(t) {
   return { directory, journal: join(directory, "deployment.json") };
 }
 
+const lockFor = (composeFile) => `${resolve(composeFile)}.deploy.lock`;
+
 test("local deployment applies and verifies the candidate before succeeding", async (t) => {
-  const { journal } = workspace(t);
+  const { directory, journal } = workspace(t);
+  const composeFile = join(directory, "base.yaml");
   const calls = [];
   let verifications = 0;
   const result = await deploy(report(), {
     journalPath: journal,
-    composeFile: "base.yaml",
+    composeFile,
     id: "deployment",
     now: () => "2026-11-27T12:00:00.000Z",
     runCompose: (compose, override) => {
@@ -47,17 +50,20 @@ test("local deployment applies and verifies the candidate before succeeding", as
     samples: 50, successes: 50, successRate: 1, p95LatencyMs: 100,
   });
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].compose, "base.yaml");
+  assert.equal(calls[0].compose, composeFile);
   assert.match(calls[0].contents, new RegExp(digest("b")));
   assert.equal(existsSync(calls[0].override), false);
+  assert.equal(existsSync(lockFor(composeFile)), false);
   assert.equal(JSON.parse(readFileSync(journal, "utf8")).status, "SUCCEEDED");
 });
 
 test("failed candidate deployment restores the verified stable image", async (t) => {
-  const { journal } = workspace(t);
+  const { directory, journal } = workspace(t);
+  const composeFile = join(directory, "compose.yaml");
   const images = [];
   const result = await deploy(report(), {
     journalPath: journal,
+    composeFile,
     runCompose: (compose, override) => {
       images.push(readFileSync(override, "utf8"));
       return { status: images.length === 1 ? 1 : 0 };
@@ -70,6 +76,7 @@ test("failed candidate deployment restores the verified stable image", async (t)
   ]);
   assert.match(images[0], new RegExp(digest("b")));
   assert.match(images[1], new RegExp(digest("a")));
+  assert.equal(existsSync(lockFor(composeFile)), false);
   assert.equal(JSON.parse(readFileSync(journal, "utf8")).status, "ROLLED_BACK");
 });
 
@@ -125,17 +132,51 @@ test("candidate verification gates success on sample count, success rate, and p9
 });
 
 test("failed rollback is retained as a terminal deployment failure", async (t) => {
-  const { journal } = workspace(t);
+  const { directory, journal } = workspace(t);
+  const composeFile = join(directory, "compose.yaml");
   let calls = 0;
   const result = await deploy(report(), {
     journalPath: journal,
-    runCompose: () => { calls += 1; return { status: 1 }; },
+    composeFile,
+    runCompose: () => { calls += 1; return { status: calls === 1 ? 0 : 1 }; },
+    runVerification: async () => { throw new Error("verification failed"); },
   });
 
   assert.equal(result.exitCode, 1);
   assert.equal(calls, 2);
   assert.equal(result.journal.status, "FAILED");
   assert.match(result.journal.transitions.at(-1).reason, /rollback/);
+  assert.equal(existsSync(lockFor(composeFile)), false);
+});
+
+test("local deployments serialize by resolved Compose file", async (t) => {
+  const { directory, journal } = workspace(t);
+  const composeFile = join(directory, "compose.yaml");
+  writeFileSync(lockFor(composeFile), "existing\n");
+  let calls = 0;
+
+  await assert.rejects(
+    deploy(report(), {
+      journalPath: journal,
+      composeFile,
+      runCompose: () => { calls += 1; return { status: 0 }; },
+    }),
+    /deployment already in progress/,
+  );
+  assert.equal(calls, 0);
+  assert.equal(existsSync(journal), false);
+  assert.equal(readFileSync(lockFor(composeFile), "utf8"), "existing\n");
+
+  const otherCompose = join(directory, "other.yaml");
+  const result = await deploy(report(), {
+    journalPath: journal,
+    composeFile: otherCompose,
+    runCompose: () => ({ status: 0 }),
+    runVerification: async () => ({
+      passed: true, samples: 50, successes: 50, successRate: 1, p95LatencyMs: 1,
+    }),
+  });
+  assert.equal(result.exitCode, 0);
 });
 
 test("invalid reports fail before Compose or journal writes", async (t) => {
