@@ -80,9 +80,16 @@ The journal is retained and temporary overrides are removed. This command operat
 the current local Compose project; it does not retag images or change infrastructure
 services. One controller can target a resolved Compose file at a time; it holds a
 `<compose-file>.deploy.lock` file until success or rollback completes. After an abrupt
-process or host termination, confirm no deployment process is running before removing
-that stale lock. The regular pipeline's `latest` tag is a build-delivery pointer, not a
-canary promotion record.
+process or host termination, first confirm the original deployment process is no longer
+running, then restore the journal's stable digest while retaining the matching lock:
+
+```bash
+node scripts/deploy.js --recover deployment.json
+```
+
+Recovery refuses terminal journals and locks owned by a different deployment, records
+the restoration result in the same journal, and removes its stale lock. The regular
+pipeline's `latest` tag is a build-delivery pointer, not a canary promotion record.
 
 Nimbus does not deploy to AWS or production. This workflow is isolated image
 verification and the deployment command updates one local stack atomically rather

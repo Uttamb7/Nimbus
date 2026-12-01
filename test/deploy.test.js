@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { deploy, verifyCandidate } from "../scripts/deploy.js";
+import { deploy, recover, verifyCandidate } from "../scripts/deploy.js";
 
 const digest = (character) => `ghcr.io/uttamb7/nimbus@sha256:${character.repeat(64)}`;
 const report = () => ({
@@ -194,4 +194,91 @@ test("invalid reports fail before Compose or journal writes", async (t) => {
   }
   assert.equal(calls, 0);
   assert.equal(existsSync(journal), false);
+});
+
+function interrupted(id = "deployment") {
+  return {
+    id,
+    stableImage: digest("a"),
+    candidateImage: digest("b"),
+    status: "VERIFYING",
+    transitions: [
+      { status: "PREPARING", timestamp: "2026-12-01T12:00:00.000Z" },
+      { status: "DEPLOYING", timestamp: "2026-12-01T12:00:01.000Z" },
+      { status: "VERIFYING", timestamp: "2026-12-01T12:00:02.000Z" },
+    ],
+  };
+}
+
+test("recovery restores the interrupted deployment's stable image", (t) => {
+  const { directory, journal } = workspace(t);
+  const composeFile = join(directory, "compose.yaml");
+  const deployment = interrupted();
+  writeFileSync(journal, JSON.stringify(deployment));
+  writeFileSync(lockFor(composeFile), `${deployment.id}\n`);
+  let overridePath;
+
+  const result = recover(deployment, {
+    journalPath: journal,
+    composeFile,
+    now: () => "2026-12-01T12:01:00.000Z",
+    runCompose: (compose, override) => {
+      assert.equal(compose, composeFile);
+      assert.match(readFileSync(override, "utf8"), new RegExp(digest("a")));
+      overridePath = override;
+      return { status: 0 };
+    },
+  });
+
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(result.journal.transitions.slice(-2).map(({ status }) => status), [
+    "ROLLING_BACK", "ROLLED_BACK",
+  ]);
+  assert.equal(JSON.parse(readFileSync(journal, "utf8")).status, "ROLLED_BACK");
+  assert.equal(existsSync(overridePath), false);
+  assert.equal(existsSync(lockFor(composeFile)), false);
+});
+
+test("failed interrupted recovery records terminal evidence and releases the lock", (t) => {
+  const { directory, journal } = workspace(t);
+  const composeFile = join(directory, "compose.yaml");
+  const deployment = interrupted();
+  writeFileSync(journal, JSON.stringify(deployment));
+  writeFileSync(lockFor(composeFile), `${deployment.id}\n`);
+
+  const result = recover(deployment, {
+    journalPath: journal,
+    composeFile,
+    runCompose: () => { throw new Error("Docker unavailable"); },
+  });
+
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.journal.status, "FAILED");
+  assert.equal(existsSync(lockFor(composeFile)), false);
+});
+
+test("recovery rejects terminal, malformed, and mismatched controller state without mutation", (t) => {
+  const { directory, journal } = workspace(t);
+  const composeFile = join(directory, "compose.yaml");
+  let calls = 0;
+  for (const [deployment, lock] of [
+    [{ ...interrupted(), status: "SUCCEEDED", transitions: [
+      ...interrupted().transitions,
+      { status: "SUCCEEDED", timestamp: "2026-12-01T12:00:03.000Z" },
+    ] }, "deployment\n"],
+    [{ ...interrupted(), stableImage: "ghcr.io/uttamb7/nimbus:latest" }, "deployment\n"],
+    [interrupted(), "other-controller\n"],
+  ]) {
+    writeFileSync(journal, JSON.stringify(deployment));
+    writeFileSync(lockFor(composeFile), lock);
+    const beforeJournal = readFileSync(journal, "utf8");
+    assert.throws(() => recover(deployment, {
+      journalPath: journal,
+      composeFile,
+      runCompose: () => { calls += 1; return { status: 0 }; },
+    }));
+    assert.equal(readFileSync(journal, "utf8"), beforeJournal);
+    assert.equal(readFileSync(lockFor(composeFile), "utf8"), lock);
+  }
+  assert.equal(calls, 0);
 });

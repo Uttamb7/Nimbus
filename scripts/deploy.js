@@ -13,6 +13,29 @@ const dockerCompose = (composeFile, overrideFile) => spawnSync(
   { stdio: "inherit" },
 );
 
+const deploymentStatuses = new Set([
+  "PREPARING", "DEPLOYING", "VERIFYING", "ROLLING_BACK", "SUCCEEDED", "ROLLED_BACK", "FAILED",
+]);
+const terminalStatuses = new Set(["SUCCEEDED", "ROLLED_BACK", "FAILED"]);
+
+function validateInterruptedJournal(journal) {
+  if (
+    !journal
+    || typeof journal.id !== "string"
+    || !/^[A-Za-z0-9._-]{1,128}$/.test(journal.id)
+    || terminalStatuses.has(journal.status)
+    || !deploymentStatuses.has(journal.status)
+    || !Array.isArray(journal.transitions)
+    || !journal.transitions.length
+    || journal.transitions.at(-1)?.status !== journal.status
+    || journal.transitions.some((transition) => (
+      !deploymentStatuses.has(transition?.status) || typeof transition.timestamp !== "string"
+    ))
+  ) throw new Error("Deployment journal is not a recoverable nonterminal deployment");
+  releaseOverrideFor(journal.stableImage);
+  releaseOverrideFor(journal.candidateImage);
+}
+
 export async function verifyCandidate(url = "http://127.0.0.1:8080", runProbe = probe) {
   const samples = [];
   const sampleCount = thresholds.minSamples;
@@ -102,9 +125,51 @@ export async function deploy(report, {
   }
 }
 
+export function recover(journal, {
+  journalPath = "deployment.json",
+  composeFile = "compose.yaml",
+  runCompose = dockerCompose,
+  now = () => new Date().toISOString(),
+} = {}) {
+  validateInterruptedJournal(journal);
+  const lockPath = `${resolve(composeFile)}.deploy.lock`;
+  if (readFileSync(lockPath, "utf8") !== `${journal.id}\n`) {
+    throw new Error("Deployment lock does not belong to the interrupted journal");
+  }
+  const record = (status, reason) => {
+    journal.status = status;
+    journal.transitions.push({ status, timestamp: now(), reason });
+    writeFileSync(journalPath, `${JSON.stringify(journal, null, 2)}\n`, { flush: true });
+  };
+  let directory;
+  try {
+    directory = mkdtempSync(join(tmpdir(), "nimbus-recover-"));
+    const stableOverride = join(directory, "stable.override.yaml");
+    writeFileSync(stableOverride, releaseOverrideFor(journal.stableImage));
+    record("ROLLING_BACK", "recovering interrupted deployment");
+    let restored = false;
+    try { restored = runCompose(composeFile, stableOverride)?.status === 0; }
+    catch {}
+    record(
+      restored ? "ROLLED_BACK" : "FAILED",
+      restored ? "interrupted deployment recovered" : "interrupted deployment recovery failed",
+    );
+    return { journal, exitCode: restored ? 0 : 1 };
+  } finally {
+    if (directory) rmSync(directory, { recursive: true, force: true });
+    rmSync(lockPath, { force: true });
+  }
+}
+
 export async function run(reportPath, journalPath) {
   if (!reportPath) {
-    throw new Error("Usage: node scripts/deploy.js <canary-report.json> [deployment.json]");
+    throw new Error(
+      "Usage: node scripts/deploy.js <canary-report.json> [deployment.json] | --recover <deployment.json>",
+    );
+  }
+  if (reportPath === "--recover") {
+    if (!journalPath) throw new Error("Usage: node scripts/deploy.js --recover <deployment.json>");
+    return recover(JSON.parse(readFileSync(journalPath, "utf8")), { journalPath });
   }
   return deploy(JSON.parse(readFileSync(reportPath, "utf8")), {
     journalPath: journalPath || "deployment.json",
