@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -17,6 +17,19 @@ const deploymentStatuses = new Set([
   "PREPARING", "DEPLOYING", "VERIFYING", "ROLLING_BACK", "SUCCEEDED", "ROLLED_BACK", "FAILED",
 ]);
 const terminalStatuses = new Set(["SUCCEEDED", "ROLLED_BACK", "FAILED"]);
+
+export function writeJournal(path, journal, {
+  write = writeFileSync,
+  replace = renameSync,
+} = {}) {
+  const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    write(temporaryPath, `${JSON.stringify(journal, null, 2)}\n`, { flush: true });
+    replace(temporaryPath, path);
+  } finally {
+    rmSync(temporaryPath, { force: true });
+  }
+}
 
 function validateInterruptedJournal(journal) {
   if (
@@ -74,7 +87,7 @@ export async function deploy(report, {
   const record = (status, reason) => {
     journal.status = status;
     journal.transitions.push({ status, timestamp: now(), ...(reason ? { reason } : {}) });
-    writeFileSync(journalPath, `${JSON.stringify(journal, null, 2)}\n`, { flush: true });
+    writeJournal(journalPath, journal);
   };
   const apply = (overrideFile) => {
     try { return runCompose(composeFile, overrideFile)?.status === 0; }
@@ -139,7 +152,7 @@ export function recover(journal, {
   const record = (status, reason) => {
     journal.status = status;
     journal.transitions.push({ status, timestamp: now(), reason });
-    writeFileSync(journalPath, `${JSON.stringify(journal, null, 2)}\n`, { flush: true });
+    writeJournal(journalPath, journal);
   };
   let directory;
   try {

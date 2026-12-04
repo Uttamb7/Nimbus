@@ -76,6 +76,8 @@ gateway. The deployed candidate must meet the verifier's 99% success-rate and 50
 limits. The journal records only aggregate sample evidence; if the candidate update or
 traffic gate fails, it applies the report's immutable stable digest and finishes
 `ROLLED_BACK`, or `FAILED` when that restoration also fails.
+Journal transitions replace the prior file atomically through a flushed temporary file
+in the same local filesystem; a failed replacement preserves the last valid record.
 The journal is retained and temporary overrides are removed. This command operates on
 the current local Compose project; it does not retag images or change infrastructure
 services. One controller can target a resolved Compose file at a time; it holds a

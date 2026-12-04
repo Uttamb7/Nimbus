@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { deploy, recover, verifyCandidate } from "../scripts/deploy.js";
+import { deploy, recover, verifyCandidate, writeJournal } from "../scripts/deploy.js";
 
 const digest = (character) => `ghcr.io/uttamb7/nimbus@sha256:${character.repeat(64)}`;
 const report = () => ({
@@ -20,6 +20,22 @@ function workspace(t) {
 }
 
 const lockFor = (composeFile) => `${resolve(composeFile)}.deploy.lock`;
+
+test("deployment journals replace atomically and preserve the previous record on failure", (t) => {
+  const { directory, journal } = workspace(t);
+  const previous = '{"status":"PREPARING"}\n';
+  writeFileSync(journal, previous);
+
+  assert.throws(() => writeJournal(journal, { status: "DEPLOYING" }, {
+    replace: () => { throw new Error("replace failed"); },
+  }), /replace failed/);
+  assert.equal(readFileSync(journal, "utf8"), previous);
+  assert.deepEqual(readdirSync(directory), ["deployment.json"]);
+
+  writeJournal(journal, { status: "DEPLOYING" });
+  assert.equal(JSON.parse(readFileSync(journal, "utf8")).status, "DEPLOYING");
+  assert.deepEqual(readdirSync(directory), ["deployment.json"]);
+});
 
 test("local deployment applies and verifies the candidate before succeeding", async (t) => {
   const { directory, journal } = workspace(t);
