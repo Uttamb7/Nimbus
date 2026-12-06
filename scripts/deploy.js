@@ -7,11 +7,26 @@ import { spawnSync } from "node:child_process";
 import { probe, summarize, thresholds } from "./canary.js";
 import { releaseOverrideFor, verifiedImages } from "./release.js";
 
-const dockerCompose = (composeFile, overrideFile) => spawnSync(
+const dockerCompose = (composeFile, overrideFile, services = []) => spawnSync(
   "docker",
-  ["compose", "-f", composeFile, "-f", overrideFile, "up", "-d", "--no-build", "--wait"],
+  [
+    "compose", "-f", composeFile, "-f", overrideFile, "up", "-d", "--no-build", "--wait",
+    ...(services.length ? ["--no-deps", ...services] : []),
+  ],
   { stdio: "inherit" },
 );
+
+const rolloutStages = [
+  {
+    name: "background-consumers",
+    services: ["payment-worker", "notification-router", "analytics-ingestor"],
+  },
+  {
+    name: "request-services",
+    services: ["identity-api", "inventory-api", "order-orchestrator"],
+  },
+  { name: "edge-control", services: ["gateway", "control-plane"] },
+];
 
 const deploymentStatuses = new Set([
   "PREPARING", "DEPLOYING", "VERIFYING", "ROLLING_BACK", "SUCCEEDED", "ROLLED_BACK", "FAILED",
@@ -82,15 +97,18 @@ export async function deploy(report, {
     stableImage: images.stable,
     candidateImage: images.candidate,
     status: null,
+    stages: [],
     transitions: [],
   };
-  const record = (status, reason) => {
+  const record = (status, reason, stage) => {
     journal.status = status;
-    journal.transitions.push({ status, timestamp: now(), ...(reason ? { reason } : {}) });
+    journal.transitions.push({
+      status, timestamp: now(), ...(stage ? { stage } : {}), ...(reason ? { reason } : {}),
+    });
     writeJournal(journalPath, journal);
   };
-  const apply = (overrideFile) => {
-    try { return runCompose(composeFile, overrideFile)?.status === 0; }
+  const apply = (overrideFile, services = []) => {
+    try { return runCompose(composeFile, overrideFile, services)?.status === 0; }
     catch { return false; }
   };
 
@@ -110,26 +128,36 @@ export async function deploy(report, {
     writeFileSync(candidateOverride, releaseOverrideFor(images.candidate));
     writeFileSync(stableOverride, releaseOverrideFor(images.stable));
     record("PREPARING");
-    record("DEPLOYING");
-    if (apply(candidateOverride)) {
-      record("VERIFYING");
+    let failedStage;
+    for (const stage of rolloutStages) {
+      record("DEPLOYING", undefined, stage.name);
+      if (!apply(candidateOverride, stage.services)) {
+        failedStage = stage.name;
+        break;
+      }
+      record("VERIFYING", undefined, stage.name);
       try {
         const { passed, ...evidence } = await runVerification();
+        journal.stages.push({ ...stage, verification: evidence });
         journal.verification = evidence;
-        if (passed) {
-          record("SUCCEEDED");
-          return { journal, exitCode: 0 };
-        }
+        if (passed) continue;
       } catch {}
+      failedStage = stage.name;
+      break;
     }
+    if (!failedStage) {
+      record("SUCCEEDED");
+      return { journal, exitCode: 0 };
+    }
+    journal.failedStage = failedStage;
     const reason = journal.status === "VERIFYING"
-      ? "candidate traffic verification failed"
-      : "candidate apply failed";
-    record("ROLLING_BACK", reason);
+      ? `candidate traffic verification failed during ${failedStage}`
+      : `candidate apply failed during ${failedStage}`;
+    record("ROLLING_BACK", reason, failedStage);
     if (apply(stableOverride)) {
-      record("ROLLED_BACK", reason);
+      record("ROLLED_BACK", reason, failedStage);
     } else {
-      record("FAILED", "candidate and rollback apply failed");
+      record("FAILED", "candidate and rollback apply failed", failedStage);
     }
     return { journal, exitCode: 1 };
   } finally {

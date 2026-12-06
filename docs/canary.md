@@ -70,12 +70,14 @@ fails, run:
 node scripts/deploy.js canary-results/report.json deployment.json
 ```
 
-The command applies only the report's immutable candidate digest to the eight runtime
-services with `--no-build --wait`, then samples 50 bounded checkouts through the local
-gateway. The deployed candidate must meet the verifier's 99% success-rate and 500 ms p95
-limits. The journal records only aggregate sample evidence; if the candidate update or
-traffic gate fails, it applies the report's immutable stable digest and finishes
-`ROLLED_BACK`, or `FAILED` when that restoration also fails.
+The command applies only the report's immutable candidate digest in three fixed stages:
+background consumers, internal request services, then the gateway and control plane.
+Each targeted Compose update uses `--no-build --wait --no-deps`, then samples 50 bounded
+checkouts through the local gateway before the next stage starts. Every stage must meet
+the verifier's 99% success-rate and 500 ms p95 limits. The journal records the stage's
+service list and aggregate sample evidence; if any candidate update or traffic gate
+fails, it applies the report's immutable stable digest to all eight runtime services and
+finishes `ROLLED_BACK`, or `FAILED` when that restoration also fails.
 Journal transitions replace the prior file atomically through a flushed temporary file
 in the same local filesystem; a failed replacement preserves the last valid record.
 The journal is retained and temporary overrides are removed. This command operates on
@@ -94,6 +96,6 @@ the restoration result in the same journal, and removes its stale lock. The regu
 pipeline's `latest` tag is a build-delivery pointer, not a canary promotion record.
 
 Nimbus does not deploy to AWS or production. This workflow is isolated image
-verification and the deployment command updates one local stack atomically rather
+verification and the deployment command stages services within one local stack rather
 than routing live traffic by percentage. Progressive 10/25/50/100 traffic shifting
-and metric-triggered rollback during those stages remain future controller work.
+remains future controller work.

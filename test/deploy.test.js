@@ -59,13 +59,25 @@ test("local deployment applies and verifies the candidate before succeeding", as
 
   assert.equal(result.exitCode, 0);
   assert.deepEqual(result.journal.transitions.map(({ status }) => status), [
-    "PREPARING", "DEPLOYING", "VERIFYING", "SUCCEEDED",
+    "PREPARING", "DEPLOYING", "VERIFYING", "DEPLOYING", "VERIFYING",
+    "DEPLOYING", "VERIFYING", "SUCCEEDED",
   ]);
-  assert.equal(verifications, 1);
+  assert.equal(verifications, 3);
   assert.deepEqual(result.journal.verification, {
     samples: 50, successes: 50, successRate: 1, p95LatencyMs: 100,
   });
-  assert.equal(calls.length, 1);
+  assert.deepEqual(result.journal.stages.map(({ name, services }) => ({ name, services })), [
+    {
+      name: "background-consumers",
+      services: ["payment-worker", "notification-router", "analytics-ingestor"],
+    },
+    {
+      name: "request-services",
+      services: ["identity-api", "inventory-api", "order-orchestrator"],
+    },
+    { name: "edge-control", services: ["gateway", "control-plane"] },
+  ]);
+  assert.equal(calls.length, 3);
   assert.equal(calls[0].compose, composeFile);
   assert.match(calls[0].contents, new RegExp(digest("b")));
   assert.equal(existsSync(calls[0].override), false);
@@ -96,27 +108,38 @@ test("failed candidate deployment restores the verified stable image", async (t)
   assert.equal(JSON.parse(readFileSync(journal, "utf8")).status, "ROLLED_BACK");
 });
 
-test("failed traffic verification restores stable without recording response details", async (t) => {
+test("failed mid-rollout verification restores every service to stable", async (t) => {
   const { journal } = workspace(t);
-  const images = [];
+  const calls = [];
+  let verifications = 0;
   const result = await deploy(report(), {
     journalPath: journal,
-    runCompose: (compose, override) => {
-      images.push(readFileSync(override, "utf8"));
+    runCompose: (compose, override, services) => {
+      calls.push({ contents: readFileSync(override, "utf8"), services });
       return { status: 0 };
     },
-    runVerification: async () => ({
-      passed: false, samples: 1, successes: 0, successRate: 0, p95LatencyMs: 100,
-    }),
+    runVerification: async () => {
+      verifications += 1;
+      return verifications === 1
+        ? { passed: true, samples: 50, successes: 50, successRate: 1, p95LatencyMs: 100 }
+        : { passed: false, samples: 1, successes: 0, successRate: 0, p95LatencyMs: 100 };
+    },
   });
 
   assert.equal(result.exitCode, 1);
   assert.deepEqual(result.journal.transitions.map(({ status }) => status), [
-    "PREPARING", "DEPLOYING", "VERIFYING", "ROLLING_BACK", "ROLLED_BACK",
+    "PREPARING", "DEPLOYING", "VERIFYING", "DEPLOYING", "VERIFYING",
+    "ROLLING_BACK", "ROLLED_BACK",
   ]);
-  assert.match(images[0], new RegExp(digest("b")));
-  assert.match(images[1], new RegExp(digest("a")));
-  assert.equal(result.journal.transitions.at(-1).reason, "candidate traffic verification failed");
+  assert.deepEqual(calls.slice(0, 2).map(({ services }) => services), [
+    ["payment-worker", "notification-router", "analytics-ingestor"],
+    ["identity-api", "inventory-api", "order-orchestrator"],
+  ]);
+  assert.deepEqual(calls[2].services, []);
+  assert.match(calls[2].contents, new RegExp(digest("a")));
+  assert.equal(result.journal.failedStage, "request-services");
+  assert.equal(result.journal.stages.length, 2);
+  assert.match(result.journal.transitions.at(-1).reason, /request-services/);
 });
 
 test("candidate verification gates success on sample count, success rate, and p95", async () => {
