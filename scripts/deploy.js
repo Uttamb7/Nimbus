@@ -16,6 +16,15 @@ const dockerCompose = (composeFile, overrideFile, services = []) => spawnSync(
   { stdio: "inherit" },
 );
 
+const dockerHealth = (composeFile, overrideFile, services) => spawnSync(
+  "docker",
+  [
+    "compose", "-f", composeFile, "-f", overrideFile,
+    "ps", "--all", "--format", "json", ...services,
+  ],
+  { encoding: "utf8" },
+);
+
 const rolloutStages = [
   {
     name: "background-consumers",
@@ -32,6 +41,28 @@ const deploymentStatuses = new Set([
   "PREPARING", "DEPLOYING", "VERIFYING", "ROLLING_BACK", "SUCCEEDED", "ROLLED_BACK", "FAILED",
 ]);
 const terminalStatuses = new Set(["SUCCEEDED", "ROLLED_BACK", "FAILED"]);
+
+export function stageServicesHealthy(output, services) {
+  try {
+    const text = output.trim();
+    const states = JSON.parse(
+      text.startsWith("[") ? text : `[${text.split("\n").filter(Boolean).join(",")}]`,
+    );
+    return Array.isArray(states) && services.every((service) => {
+      const matches = states.filter((state) => state?.Service === service);
+      return matches.length === 1
+        && matches[0].State === "running"
+        && matches[0].Health === "healthy";
+    });
+  } catch {
+    return false;
+  }
+}
+
+function inspectStageHealth(composeFile, overrideFile, services) {
+  const result = dockerHealth(composeFile, overrideFile, services);
+  return result.status === 0 && stageServicesHealthy(result.stdout, services);
+}
 
 export function writeJournal(path, journal, {
   write = writeFileSync,
@@ -87,6 +118,7 @@ export async function deploy(report, {
   composeFile = "compose.yaml",
   runCompose = dockerCompose,
   runVerification = verifyCandidate,
+  runHealth = inspectStageHealth,
   now = () => new Date().toISOString(),
   id = randomUUID(),
 } = {}) {
@@ -129,20 +161,32 @@ export async function deploy(report, {
     writeFileSync(stableOverride, releaseOverrideFor(images.stable));
     record("PREPARING");
     let failedStage;
+    let failureReason;
     for (const stage of rolloutStages) {
       record("DEPLOYING", undefined, stage.name);
       if (!apply(candidateOverride, stage.services)) {
         failedStage = stage.name;
+        failureReason = `candidate apply failed during ${failedStage}`;
         break;
       }
       record("VERIFYING", undefined, stage.name);
       try {
         const { passed, ...evidence } = await runVerification();
-        journal.stages.push({ ...stage, verification: evidence });
+        let runtimeHealthy = false;
+        if (passed) {
+          try {
+            runtimeHealthy = runHealth(composeFile, candidateOverride, stage.services);
+          } catch {}
+        }
+        journal.stages.push({ ...stage, verification: evidence, runtimeHealthy });
         journal.verification = evidence;
-        if (passed) continue;
+        if (passed && runtimeHealthy) continue;
+        failureReason = passed
+          ? `candidate runtime health failed during ${stage.name}`
+          : `candidate traffic verification failed during ${stage.name}`;
       } catch {}
       failedStage = stage.name;
+      failureReason ||= `candidate traffic verification failed during ${failedStage}`;
       break;
     }
     if (!failedStage) {
@@ -150,9 +194,7 @@ export async function deploy(report, {
       return { journal, exitCode: 0 };
     }
     journal.failedStage = failedStage;
-    const reason = journal.status === "VERIFYING"
-      ? `candidate traffic verification failed during ${failedStage}`
-      : `candidate apply failed during ${failedStage}`;
+    const reason = failureReason;
     record("ROLLING_BACK", reason, failedStage);
     if (apply(stableOverride)) {
       record("ROLLED_BACK", reason, failedStage);

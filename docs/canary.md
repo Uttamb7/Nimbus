@@ -74,9 +74,11 @@ The command applies only the report's immutable candidate digest in three fixed 
 background consumers, internal request services, then the gateway and control plane.
 Each targeted Compose update uses `--no-build --wait --no-deps`, then samples 50 bounded
 checkouts through the local gateway before the next stage starts. Every stage must meet
-the verifier's 99% success-rate and 500 ms p95 limits. The journal records the stage's
-service list and aggregate sample evidence; if any candidate update or traffic gate
-fails, it applies the report's immutable stable digest to all eight runtime services and
+the verifier's 99% success-rate and 500 ms p95 limits. After that traffic gate, the
+controller rechecks that every service in the stage remains running and healthy before
+advancing. The journal records the stage's service list, aggregate sample evidence, and
+runtime-health result; if any candidate update, traffic gate, or health recheck fails,
+it applies the report's immutable stable digest to all eight runtime services and
 finishes `ROLLED_BACK`, or `FAILED` when that restoration also fails.
 Journal transitions replace the prior file atomically through a flushed temporary file
 in the same local filesystem; a failed replacement preserves the last valid record.

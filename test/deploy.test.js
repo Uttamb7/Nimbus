@@ -3,7 +3,9 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { deploy, recover, verifyCandidate, writeJournal } from "../scripts/deploy.js";
+import {
+  deploy, recover, stageServicesHealthy, verifyCandidate, writeJournal,
+} from "../scripts/deploy.js";
 
 const digest = (character) => `ghcr.io/uttamb7/nimbus@sha256:${character.repeat(64)}`;
 const report = () => ({
@@ -41,6 +43,7 @@ test("local deployment applies and verifies the candidate before succeeding", as
   const { directory, journal } = workspace(t);
   const composeFile = join(directory, "base.yaml");
   const calls = [];
+  const healthChecks = [];
   let verifications = 0;
   const result = await deploy(report(), {
     journalPath: journal,
@@ -54,6 +57,10 @@ test("local deployment applies and verifies the candidate before succeeding", as
     runVerification: async () => {
       verifications += 1;
       return { passed: true, samples: 50, successes: 50, successRate: 1, p95LatencyMs: 100 };
+    },
+    runHealth: (compose, override, services) => {
+      healthChecks.push({ compose, override, services });
+      return true;
     },
   });
 
@@ -77,7 +84,15 @@ test("local deployment applies and verifies the candidate before succeeding", as
     },
     { name: "edge-control", services: ["gateway", "control-plane"] },
   ]);
+  assert(result.journal.stages.every(({ runtimeHealthy }) => runtimeHealthy === true));
   assert.equal(calls.length, 3);
+  assert.deepEqual(healthChecks.map(({ services }) => services), [
+    ["payment-worker", "notification-router", "analytics-ingestor"],
+    ["identity-api", "inventory-api", "order-orchestrator"],
+    ["gateway", "control-plane"],
+  ]);
+  assert(healthChecks.every(({ compose }) => compose === composeFile));
+  assert(healthChecks.every(({ override }) => override === healthChecks[0].override));
   assert.equal(calls[0].compose, composeFile);
   assert.match(calls[0].contents, new RegExp(digest("b")));
   assert.equal(existsSync(calls[0].override), false);
@@ -124,6 +139,7 @@ test("failed mid-rollout verification restores every service to stable", async (
         ? { passed: true, samples: 50, successes: 50, successRate: 1, p95LatencyMs: 100 }
         : { passed: false, samples: 1, successes: 0, successRate: 0, p95LatencyMs: 100 };
     },
+    runHealth: () => true,
   });
 
   assert.equal(result.exitCode, 1);
@@ -170,6 +186,43 @@ test("candidate verification gates success on sample count, success rate, and p9
   assert.equal(slow.passed, false);
 });
 
+test("staged runtime health requires one healthy running state per service", () => {
+  const services = ["payment-worker", "notification-router"];
+  const healthy = services.map((Service) => ({ Service, State: "running", Health: "healthy" }));
+  assert.equal(stageServicesHealthy(JSON.stringify(healthy), services), true);
+  assert.equal(stageServicesHealthy(healthy.map(JSON.stringify).join("\n"), services), true);
+  assert.equal(stageServicesHealthy(JSON.stringify(healthy.slice(1)), services), false);
+  assert.equal(stageServicesHealthy(JSON.stringify([
+    healthy[0], { ...healthy[1], Health: "unhealthy" },
+  ]), services), false);
+  assert.equal(stageServicesHealthy("not json", services), false);
+});
+
+test("failed staged runtime health restores every service to stable", async (t) => {
+  const { journal } = workspace(t);
+  const calls = [];
+  const result = await deploy(report(), {
+    journalPath: journal,
+    runCompose: (compose, override, services) => {
+      calls.push({ contents: readFileSync(override, "utf8"), services });
+      return { status: 0 };
+    },
+    runVerification: async () => ({
+      passed: true, samples: 50, successes: 50, successRate: 1, p95LatencyMs: 100,
+    }),
+    runHealth: () => { throw new Error("inspection failed"); },
+  });
+
+  assert.equal(result.exitCode, 1);
+  assert.deepEqual(calls.map(({ services }) => services), [
+    ["payment-worker", "notification-router", "analytics-ingestor"], [],
+  ]);
+  assert.equal(result.journal.failedStage, "background-consumers");
+  assert.equal(result.journal.stages[0].runtimeHealthy, false);
+  assert.match(result.journal.transitions.at(-1).reason, /runtime health.*background-consumers/);
+  assert.match(calls[1].contents, new RegExp(digest("a")));
+});
+
 test("failed rollback is retained as a terminal deployment failure", async (t) => {
   const { directory, journal } = workspace(t);
   const composeFile = join(directory, "compose.yaml");
@@ -214,6 +267,7 @@ test("local deployments serialize by resolved Compose file", async (t) => {
     runVerification: async () => ({
       passed: true, samples: 50, successes: 50, successRate: 1, p95LatencyMs: 1,
     }),
+    runHealth: () => true,
   });
   assert.equal(result.exitCode, 0);
 });
