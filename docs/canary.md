@@ -79,7 +79,8 @@ controller rechecks that every service in the stage remains running and healthy 
 advancing. The journal records the stage's service list, aggregate sample evidence, and
 runtime-health result; if any candidate update, traffic gate, or health recheck fails,
 it applies the report's immutable stable digest to all eight runtime services and
-finishes `ROLLED_BACK`, or `FAILED` when that restoration also fails.
+independently rechecks all eight as running and healthy before finishing `ROLLED_BACK`.
+A failed restore or runtime-health recheck finishes `FAILED`.
 Journal transitions replace the prior file atomically through a flushed temporary file
 in the same local filesystem; a failed replacement preserves the last valid record.
 The journal is retained and temporary overrides are removed. This command operates on
@@ -93,8 +94,9 @@ running, then restore the journal's stable digest while retaining the matching l
 node scripts/deploy.js --recover deployment.json
 ```
 
-Recovery refuses terminal journals and locks owned by a different deployment, records
-the restoration result in the same journal, and removes its stale lock. The regular
+Recovery refuses terminal journals and locks owned by a different deployment, rechecks
+all runtime services through the stable override, records the aggregate restoration
+result in the same journal, and removes its stale lock. The regular
 pipeline's `latest` tag is a build-delivery pointer, not a canary promotion record.
 
 Nimbus does not deploy to AWS or production. This workflow is isolated image

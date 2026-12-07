@@ -111,6 +111,7 @@ test("failed candidate deployment restores the verified stable image", async (t)
       images.push(readFileSync(override, "utf8"));
       return { status: images.length === 1 ? 1 : 0 };
     },
+    runHealth: () => true,
   });
 
   assert.equal(result.exitCode, 1);
@@ -119,6 +120,7 @@ test("failed candidate deployment restores the verified stable image", async (t)
   ]);
   assert.match(images[0], new RegExp(digest("b")));
   assert.match(images[1], new RegExp(digest("a")));
+  assert.equal(result.journal.rollbackRuntimeHealthy, true);
   assert.equal(existsSync(lockFor(composeFile)), false);
   assert.equal(JSON.parse(readFileSync(journal, "utf8")).status, "ROLLED_BACK");
 });
@@ -210,7 +212,10 @@ test("failed staged runtime health restores every service to stable", async (t) 
     runVerification: async () => ({
       passed: true, samples: 50, successes: 50, successRate: 1, p95LatencyMs: 100,
     }),
-    runHealth: () => { throw new Error("inspection failed"); },
+    runHealth: () => {
+      if (calls.length === 1) throw new Error("inspection failed");
+      return true;
+    },
   });
 
   assert.equal(result.exitCode, 1);
@@ -219,8 +224,24 @@ test("failed staged runtime health restores every service to stable", async (t) 
   ]);
   assert.equal(result.journal.failedStage, "background-consumers");
   assert.equal(result.journal.stages[0].runtimeHealthy, false);
+  assert.equal(result.journal.rollbackRuntimeHealthy, true);
   assert.match(result.journal.transitions.at(-1).reason, /runtime health.*background-consumers/);
   assert.match(calls[1].contents, new RegExp(digest("a")));
+});
+
+test("unhealthy restored runtime is retained as a terminal deployment failure", async (t) => {
+  const { journal } = workspace(t);
+  const result = await deploy(report(), {
+    journalPath: journal,
+    runCompose: () => ({ status: 0 }),
+    runVerification: async () => { throw new Error("verification failed"); },
+    runHealth: () => false,
+  });
+
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.journal.status, "FAILED");
+  assert.equal(result.journal.rollbackRuntimeHealthy, false);
+  assert.match(result.journal.transitions.at(-1).reason, /rollback runtime health failed/);
 });
 
 test("failed rollback is retained as a terminal deployment failure", async (t) => {
@@ -321,6 +342,16 @@ test("recovery restores the interrupted deployment's stable image", (t) => {
       overridePath = override;
       return { status: 0 };
     },
+    runHealth: (compose, override, services) => {
+      assert.equal(compose, composeFile);
+      assert.equal(override, overridePath);
+      assert.deepEqual(services, [
+        "payment-worker", "notification-router", "analytics-ingestor",
+        "identity-api", "inventory-api", "order-orchestrator",
+        "gateway", "control-plane",
+      ]);
+      return true;
+    },
   });
 
   assert.equal(result.exitCode, 0);
@@ -328,6 +359,7 @@ test("recovery restores the interrupted deployment's stable image", (t) => {
     "ROLLING_BACK", "ROLLED_BACK",
   ]);
   assert.equal(JSON.parse(readFileSync(journal, "utf8")).status, "ROLLED_BACK");
+  assert.equal(result.journal.rollbackRuntimeHealthy, true);
   assert.equal(existsSync(overridePath), false);
   assert.equal(existsSync(lockFor(composeFile)), false);
 });
@@ -347,6 +379,27 @@ test("failed interrupted recovery records terminal evidence and releases the loc
 
   assert.equal(result.exitCode, 1);
   assert.equal(result.journal.status, "FAILED");
+  assert.equal(existsSync(lockFor(composeFile)), false);
+});
+
+test("interrupted recovery fails closed when restored runtime inspection fails", (t) => {
+  const { directory, journal } = workspace(t);
+  const composeFile = join(directory, "compose.yaml");
+  const deployment = interrupted();
+  writeFileSync(journal, JSON.stringify(deployment));
+  writeFileSync(lockFor(composeFile), `${deployment.id}\n`);
+
+  const result = recover(deployment, {
+    journalPath: journal,
+    composeFile,
+    runCompose: () => ({ status: 0 }),
+    runHealth: () => { throw new Error("inspection failed"); },
+  });
+
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.journal.status, "FAILED");
+  assert.equal(result.journal.rollbackRuntimeHealthy, false);
+  assert.match(result.journal.transitions.at(-1).reason, /runtime health failed/);
   assert.equal(existsSync(lockFor(composeFile)), false);
 });
 

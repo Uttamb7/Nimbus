@@ -36,6 +36,7 @@ const rolloutStages = [
   },
   { name: "edge-control", services: ["gateway", "control-plane"] },
 ];
+const runtimeServices = rolloutStages.flatMap(({ services }) => services);
 
 const deploymentStatuses = new Set([
   "PREPARING", "DEPLOYING", "VERIFYING", "ROLLING_BACK", "SUCCEEDED", "ROLLED_BACK", "FAILED",
@@ -196,10 +197,24 @@ export async function deploy(report, {
     journal.failedStage = failedStage;
     const reason = failureReason;
     record("ROLLING_BACK", reason, failedStage);
-    if (apply(stableOverride)) {
+    const rollbackApplied = apply(stableOverride);
+    let rollbackRuntimeHealthy = false;
+    if (rollbackApplied) {
+      try {
+        rollbackRuntimeHealthy = runHealth(composeFile, stableOverride, runtimeServices);
+      } catch {}
+    }
+    journal.rollbackRuntimeHealthy = rollbackRuntimeHealthy;
+    if (rollbackRuntimeHealthy) {
       record("ROLLED_BACK", reason, failedStage);
     } else {
-      record("FAILED", "candidate and rollback apply failed", failedStage);
+      record(
+        "FAILED",
+        rollbackApplied
+          ? "candidate rollback runtime health failed"
+          : "candidate rollback apply failed",
+        failedStage,
+      );
     }
     return { journal, exitCode: 1 };
   } finally {
@@ -212,6 +227,7 @@ export function recover(journal, {
   journalPath = "deployment.json",
   composeFile = "compose.yaml",
   runCompose = dockerCompose,
+  runHealth = inspectStageHealth,
   now = () => new Date().toISOString(),
 } = {}) {
   validateInterruptedJournal(journal);
@@ -230,12 +246,20 @@ export function recover(journal, {
     const stableOverride = join(directory, "stable.override.yaml");
     writeFileSync(stableOverride, releaseOverrideFor(journal.stableImage));
     record("ROLLING_BACK", "recovering interrupted deployment");
+    let restoreApplied = false;
     let restored = false;
-    try { restored = runCompose(composeFile, stableOverride)?.status === 0; }
-    catch {}
+    try {
+      restoreApplied = runCompose(composeFile, stableOverride)?.status === 0;
+      restored = restoreApplied && runHealth(composeFile, stableOverride, runtimeServices);
+    } catch {}
+    journal.rollbackRuntimeHealthy = restored;
     record(
       restored ? "ROLLED_BACK" : "FAILED",
-      restored ? "interrupted deployment recovered" : "interrupted deployment recovery failed",
+      restored
+        ? "interrupted deployment recovered"
+        : restoreApplied
+          ? "interrupted deployment runtime health failed"
+          : "interrupted deployment recovery apply failed",
     );
     return { journal, exitCode: restored ? 0 : 1 };
   } finally {
